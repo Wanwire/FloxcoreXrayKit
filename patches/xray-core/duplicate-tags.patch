@@ -1,0 +1,161 @@
+diff --git a/app/router/router.go b/app/router/router.go
+index cd695d8..61b7af2 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -56,7 +56,8 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
+ 
+ 	r.rules.Store(new([]*Rule))
+ 	r.balancers.Store(&map[string]*Balancer{})
+-	return r.ReloadRules(config, false)
++	// FloxcoreXrayLib: duplicate tags do not stop the start (see reloadRules)
++	return r.reloadRules(config, false, false)
+ }
+ 
+ // PickRoute implements routing.Router.
+@@ -93,6 +94,15 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
+ }
+ 
+ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
++	return r.reloadRules(config, shouldAppend, true)
++}
++
++// reloadRules is ReloadRules (FloxcoreXrayLib). Without checkDuplicates it
++// starts as Init of xray-core v26.7.28 did: a balancer replaces an earlier
++// balancer with its tag, and rules can share a ruleTag. Since v26.9.9 Init
++// calls ReloadRules (XTLS/Xray-core#6678), so a configuration that repeats a
++// balancer, which some server configurations do, stopped the start.
++func (r *Router) reloadRules(config *Config, shouldAppend, checkDuplicates bool) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+ 
+@@ -111,7 +121,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 	}
+ 
+ 	for _, rule := range config.BalancingRule {
+-		if _, found := newBalancers[rule.Tag]; found {
++		if _, found := newBalancers[rule.Tag]; found && checkDuplicates {
+ 			return errors.New("duplicate balancer tag")
+ 		}
+ 		balancer, err := rule.Build(r.ohm, r.dispatcher)
+@@ -132,7 +142,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 			Tag:       rule.GetTag(),
+ 			RuleTag:   rule.GetRuleTag(),
+ 		}
+-		if rr.RuleTag != "" && existTags[rr.RuleTag] {
++		if checkDuplicates && rr.RuleTag != "" && existTags[rr.RuleTag] {
+ 			return errors.New("duplicate ruleTag ", rr.RuleTag)
+ 		}
+ 		existTags[rr.RuleTag] = true
+diff --git a/app/router/router_duplicates_test.go b/app/router/router_duplicates_test.go
+new file mode 100644
+index 0000000..e7234aa
+--- /dev/null
++++ b/app/router/router_duplicates_test.go
+@@ -0,0 +1,107 @@
++package router_test
++
++import (
++	"context"
++	"testing"
++
++	"github.com/golang/mock/gomock"
++	. "github.com/xtls/xray-core/app/router"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	routing_session "github.com/xtls/xray-core/features/routing/session"
++	"github.com/xtls/xray-core/testing/mocks"
++)
++
++// FloxcoreXrayLib: Init accepts duplicate tags as xray-core v26.7.28 did,
++// and ReloadRules of the API still rejects them
++
++func TestInitUsesTheLastBalancerOfATag(t *testing.T) {
++	config := &Config{
++		Rule: []*RoutingRule{
++			{
++				TargetTag: &RoutingRule_BalancingTag{BalancingTag: "balance"},
++				Networks:  []net.Network{net.Network_TCP},
++			},
++		},
++		BalancingRule: []*BalancingRule{
++			{Tag: "balance", OutboundSelector: []string{"first-"}},
++			{Tag: "balance", OutboundSelector: []string{"last-"}},
++		},
++	}
++
++	mockCtl := gomock.NewController(t)
++	defer mockCtl.Finish()
++
++	mockHs := mocks.NewOutboundHandlerSelector(mockCtl)
++	// A Select of "first-" is an unexpected call, which fails the test
++	mockHs.EXPECT().Select(gomock.Eq([]string{"last-"})).Return([]string{"last"})
++
++	r := new(Router)
++	common.Must(r.Init(context.TODO(), config, mocks.NewDNSClient(mockCtl), &mockOutboundManager{
++		Manager:         mocks.NewOutboundManager(mockCtl),
++		HandlerSelector: mockHs,
++	}, nil))
++
++	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
++	}})
++	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
++	common.Must(err)
++	if tag := route.GetOutboundTag(); tag != "last" {
++		t.Error("expect tag 'last', but actually ", tag)
++	}
++}
++
++func TestInitAcceptsRulesThatShareARuleTag(t *testing.T) {
++	config := &Config{
++		Rule: []*RoutingRule{
++			{
++				TargetTag: &RoutingRule_Tag{Tag: "a"},
++				Networks:  []net.Network{net.Network_TCP},
++				RuleTag:   "same",
++			},
++			{
++				TargetTag: &RoutingRule_Tag{Tag: "b"},
++				Networks:  []net.Network{net.Network_UDP},
++				RuleTag:   "same",
++			},
++		},
++	}
++
++	r := new(Router)
++	common.Must(r.Init(context.TODO(), config, nil, nil, nil))
++
++	if count := len(r.ListRule()); count != 2 {
++		t.Error("expect 2 rules, but actually ", count)
++	}
++}
++
++func TestReloadRulesRejectsDuplicateTags(t *testing.T) {
++	r := new(Router)
++	common.Must(r.Init(context.TODO(), &Config{}, nil, nil, nil))
++
++	balancers := &Config{
++		BalancingRule: []*BalancingRule{
++			{Tag: "balance", OutboundSelector: []string{"first-"}},
++			{Tag: "balance", OutboundSelector: []string{"last-"}},
++		},
++	}
++	if err := r.ReloadRules(balancers, false); err == nil {
++		t.Error("expect an error for a duplicate balancer tag")
++	}
++
++	rule := &Config{
++		Rule: []*RoutingRule{
++			{
++				TargetTag: &RoutingRule_Tag{Tag: "a"},
++				Networks:  []net.Network{net.Network_TCP},
++				RuleTag:   "same",
++			},
++		},
++	}
++	common.Must(r.ReloadRules(rule, false))
++	if err := r.ReloadRules(rule, true); err == nil {
++		t.Error("expect an error for a duplicate ruleTag")
++	}
++}
