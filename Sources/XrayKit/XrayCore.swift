@@ -301,6 +301,99 @@ public struct GoMemoryStats {
     }
 }
 
+/// What the trace log has seen since it started. See `XrayCore.startTraceLog`.
+public struct XrayTraceLogCounters: Equatable {
+    /// Connections to a server that xray-core could not make.
+    public let failedDials: Int
+    /// Lines that tell of a timeout.
+    public let timeouts: Int
+    /// Lines that tell of a connection that the other side reset.
+    public let resets: Int
+    /// Lines that tell of a connection that the other side refused.
+    public let refusals: Int
+    /// Lines that tell that the network or the host cannot be reached.
+    public let unreachable: Int
+    /// Lines that tell of a TLS or REALITY handshake that failed.
+    public let handshakeFailures: Int
+    /// Connections through a balancer with `demote` that got no reply.
+    public let connectionsWithoutReply: Int
+    /// The times that a balancer started to pass over an outbound.
+    public let demotions: Int
+    /// Connections for which a balancer had no outbound: none is alive.
+    public let connectionsWithoutRoute: Int
+    /// DNS queries of the device that got no reply.
+    public let dnsQueriesWithoutReply: Int
+    /// Lines written to the file.
+    public let lines: Int
+    /// Messages for single UDP packets, which the trace log leaves out.
+    public let skipped: Int
+    /// Lines that could not be written.
+    public let lost: Int
+    /// The last line that increased one of the counters up to
+    /// `dnsQueriesWithoutReply`, with its time of day, cut off at 300 bytes.
+    /// Empty when none has increased.
+    public let lastClue: String
+    /// The destination of the connection that `lastClue` is about, as
+    /// "tcp:example.com:443". Empty when xray-core did not tell it.
+    public let lastClueDestination: String
+    /// The tag of the outbound of that connection. Empty when xray-core did
+    /// not tell it, and for the default outbound.
+    public let lastClueOutbound: String
+
+    /// The sum of the counters that tell of a failure. It increases when the
+    /// trace log gets a new clue.
+    public var clues: Int {
+        failedDials + timeouts + resets + refusals + unreachable + handshakeFailures
+            + connectionsWithoutReply + demotions + connectionsWithoutRoute + dnsQueriesWithoutReply
+    }
+
+    /// Parses the form produced by the Go layer: a line of ","-separated
+    /// "key=value" fields, then a line each for the last clue, its
+    /// destination and its outbound.
+    fileprivate init?(serialized: String) {
+        let parts = serialized.split(separator: "\n", maxSplits: 3, omittingEmptySubsequences: false)
+        var values: [String: Int] = [:]
+        for field in parts[0].split(separator: ",") {
+            let pair = field.split(separator: "=")
+            guard pair.count == 2, let value = Int(pair[1]) else { continue }
+            values[String(pair[0])] = value
+        }
+        guard
+            let failedDials = values["dial"],
+            let timeouts = values["timeout"],
+            let resets = values["reset"],
+            let refusals = values["refused"],
+            let unreachable = values["unreachable"],
+            let handshakeFailures = values["handshake"],
+            let connectionsWithoutReply = values["noreply"],
+            let demotions = values["demoted"],
+            let connectionsWithoutRoute = values["noroute"],
+            let dnsQueriesWithoutReply = values["dnsnoreply"],
+            let lines = values["lines"],
+            let skipped = values["skipped"],
+            let lost = values["lost"]
+        else {
+            return nil
+        }
+        self.failedDials = failedDials
+        self.timeouts = timeouts
+        self.resets = resets
+        self.refusals = refusals
+        self.unreachable = unreachable
+        self.handshakeFailures = handshakeFailures
+        self.connectionsWithoutReply = connectionsWithoutReply
+        self.demotions = demotions
+        self.connectionsWithoutRoute = connectionsWithoutRoute
+        self.dnsQueriesWithoutReply = dnsQueriesWithoutReply
+        self.lines = lines
+        self.skipped = skipped
+        self.lost = lost
+        self.lastClue = parts.count > 1 ? String(parts[1]) : ""
+        self.lastClueDestination = parts.count > 2 ? String(parts[2]) : ""
+        self.lastClueOutbound = parts.count > 3 ? String(parts[3]) : ""
+    }
+}
+
 public enum XrayCore {
     public static let controller: XrayCoreManager = XrayCoreManager()
 
@@ -321,6 +414,36 @@ public enum XrayCore {
     /// it when diagnosing retention, not on a timer.
     public static func heapProfile(top: Int = 12) -> String {
         LibxraygoGoHeapProfile(top)
+    }
+
+    /// Starts the trace log: a copy in a file of all that xray-core logs, at
+    /// the debug level and with its access log and DNS log, each line with the
+    /// time of day in front, in the time zone of the device at the start. The log of the configuration does not change, and
+    /// xray-core does not restart. The trace log stays on when xray-core
+    /// restarts, until `stopTraceLog()`.
+    ///
+    /// The file is appended to. When it reaches `maxBytes` it becomes the older
+    /// file (for "xray.log": "xray.1.log", which replaces the last older file)
+    /// and a new file starts. 0 means no limit. The directory must exist.
+    ///
+    /// A trace log that runs is stopped first, and the counters start at zero.
+    public static func startTraceLog(at file: URL, maxBytes: Int64) throws {
+        var error: NSError?
+        // The Go runtime does not know the time zone of the device on iOS
+        if !LibxraygoStartTraceLog(file.path, maxBytes, TimeZone.current.secondsFromGMT(), &error) {
+            throw error ?? CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    /// Stops the trace log and closes its file.
+    public static func stopTraceLog() {
+        LibxraygoStopTraceLog()
+    }
+
+    /// What the trace log has seen since it started. Cheap enough to call each
+    /// second. The values stay after `stopTraceLog()`.
+    public static func traceLogCounters() -> XrayTraceLogCounters? {
+        XrayTraceLogCounters(serialized: LibxraygoTraceLogCounters())
     }
     
     public static func run(config: Data, assets: URL) -> Result<Void, NEVPNError> {

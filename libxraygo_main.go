@@ -165,6 +165,7 @@ func (controller *XrayCoreController) doStart(configContent string) error {
 		return fmt.Errorf("core init failed: %w", err)
 	}
 	controller.statsManager = controller.coreInstance.GetFeature(xraycorestats.ManagerType()).(xraycorestats.Manager)
+	traceLogger.attach(controller.coreInstance)
 
 	controller.IsRunning = true
 	if err := controller.coreInstance.Start(); err != nil {

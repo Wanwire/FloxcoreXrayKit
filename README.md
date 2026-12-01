@@ -68,6 +68,14 @@ Task.detached {
     print(controller.refreshConnections())
 }
 
+/* Copy all that xray-core logs at the debug level, with its access log and DNS log, to a file.
+   The log of the configuration does not change, and xray-core does not restart */
+try XrayCore.startTraceLog(at: folder.appendingPathComponent("xray.log"), maxBytes: 8 << 20)
+if let counters = XrayCore.traceLogCounters() {
+    print("Lines that tell of a failure: \(counters.clues), the last one: \(counters.lastClue)")
+}
+XrayCore.stopTraceLog()
+
 /* Stop XrayCore */
 Task {
     await controller.stop()
