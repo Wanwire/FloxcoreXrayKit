@@ -1,0 +1,132 @@
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index b52f5a7..912c349 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -522,7 +522,12 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 						seqStr,
+ 						chunk,
+ 					)
+-					wroteRequest.Close()
++					// An HTTP/3 server can answer before it has the body. PostPacket
++					// then returns while the body is still being sent, and the next
++					// POST must wait for WroteRequest, or the bodies queue up in memory.
++					if c, ok := hClient.(*DefaultDialerClient); !ok || c.httpVersion != "3" || err != nil {
++						wroteRequest.Close()
++					}
+ 					if err != nil {
+ 						errors.LogInfoInner(ctx, err, "failed to send upload")
+ 						uploadPipeReader.Interrupt()
+diff --git a/transport/internet/splithttp/early_answer_test.go b/transport/internet/splithttp/early_answer_test.go
+new file mode 100644
+index 0000000..733be58
+--- /dev/null
++++ b/transport/internet/splithttp/early_answer_test.go
+@@ -0,0 +1,108 @@
++package splithttp_test
++
++import (
++	"context"
++	gotls "crypto/tls"
++	"fmt"
++	"io"
++	"net/http"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/apernet/quic-go"
++	"github.com/apernet/quic-go/http3"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol/tls/cert"
++	"github.com/xtls/xray-core/testing/servers/udp"
++	"github.com/xtls/xray-core/transport/internet"
++	. "github.com/xtls/xray-core/transport/internet/splithttp"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++// A server can answer an upload POST before it has the body (a server behind a
++// frontend does this). In packet-up mode over HTTP/3 the client must then still
++// wait until the body is sent before it sends the next POST. If it does not,
++// the bodies of all POSTs that the network cannot carry yet stay in memory.
++func Test_PacketUpH3_ServerAnswersBeforeBody(t *testing.T) {
++	const postBytes = 100000
++	const posts = 10
++
++	port := udp.PickPort()
++	ct, ctHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
++	certPEM, keyPEM := ct.ToPEM()
++	keyPair, err := gotls.X509KeyPair(certPEM, keyPEM)
++	common.Must(err)
++
++	var open, most atomic.Int32
++	var received atomic.Int64
++	server := &http3.Server{
++		Addr:      fmt.Sprintf("127.0.0.1:%d", port),
++		TLSConfig: http3.ConfigureTLSConfig(&gotls.Config{Certificates: []gotls.Certificate{keyPair}}),
++		// Small windows: the client cannot send a body before the server reads it.
++		QUICConfig: &quic.Config{
++			InitialStreamReceiveWindow:     16384,
++			MaxStreamReceiveWindow:         16384,
++			InitialConnectionReceiveWindow: 32768,
++			MaxConnectionReceiveWindow:     32768,
++		},
++		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(http.StatusOK)
++			w.(http.Flusher).Flush()
++			if r.Method != http.MethodPost {
++				<-r.Context().Done()
++				return
++			}
++			now := open.Add(1)
++			defer open.Add(-1)
++			for {
++				m := most.Load()
++				if now <= m || most.CompareAndSwap(m, now) {
++					break
++				}
++			}
++			// The end of the answer, then the body.
++			w.(http3.HTTPStreamer).HTTPStream().Close()
++			time.Sleep(50 * time.Millisecond)
++			n, _ := io.Copy(io.Discard, r.Body)
++			received.Add(n)
++		}),
++	}
++	go server.ListenAndServe()
++	defer server.Close()
++	time.Sleep(200 * time.Millisecond)
++
++	streamSettings := &internet.MemoryStreamConfig{
++		ProtocolName: "splithttp",
++		ProtocolSettings: &Config{
++			Path:                 "/sh",
++			ScMaxEachPostBytes:   &RangeConfig{From: postBytes, To: postBytes},
++			ScMinPostsIntervalMs: &RangeConfig{From: 1, To: 1},
++		},
++		SecurityType: "tls",
++		SecuritySettings: &tls.Config{
++			PinnedPeerCertSha256: [][]byte{ctHash[:]},
++			NextProtocol:         []string{"h3"},
++		},
++	}
++	conn, err := Dial(context.Background(), net.UDPDestination(net.DomainAddress("localhost"), port), streamSettings)
++	common.Must(err)
++	defer conn.Close()
++
++	block := make([]byte, postBytes)
++	for i := 0; i < posts; i++ {
++		common.Must2(conn.Write(block))
++	}
++	deadline := time.Now().Add(10 * time.Second)
++	for received.Load() < posts*postBytes && time.Now().Before(deadline) {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if n := received.Load(); n != posts*postBytes {
++		t.Error("the server got ", n, " bytes, not ", posts*postBytes)
++	}
++	// 2 and not 1: the server can get the next POST before it has counted the end of the last one.
++	if m := most.Load(); m > 2 {
++		t.Error("the client had ", m, " upload POSTs open at the same time")
++	}
++}
