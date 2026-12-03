@@ -271,6 +271,13 @@ public struct GoMemoryStats {
     public let system: UInt64
     /// Number of live goroutines, a direct proxy for live connections.
     public let goroutines: Int
+    /// The garbage collections since the start of the process.
+    public let collections: UInt64
+    /// The CPU time that the garbage collections used, in nanoseconds: an estimate of the runtime.
+    public let collectorCpuNanoseconds: UInt64
+
+    /// The memory that the memory limit of the runtime counts.
+    public var managed: UInt64 { system >= heapReleased ? system - heapReleased : 0 }
 
     /// Parses the ","-separated "key=value" form produced by the Go layer.
     fileprivate init?(serialized: String) {
@@ -287,7 +294,9 @@ public struct GoMemoryStats {
             let heapSystem = values["heapsys"],
             let stackSystem = values["stacksys"],
             let system = values["sys"],
-            let goroutines = values["goroutines"]
+            let goroutines = values["goroutines"],
+            let collections = values["numgc"],
+            let collectorCpuNanoseconds = values["gccpuns"]
         else {
             return nil
         }
@@ -298,6 +307,8 @@ public struct GoMemoryStats {
         self.stackSystem = stackSystem
         self.system = system
         self.goroutines = Int(goroutines)
+        self.collections = collections
+        self.collectorCpuNanoseconds = collectorCpuNanoseconds
     }
 }
 

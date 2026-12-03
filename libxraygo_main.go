@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -293,16 +294,33 @@ func XrayCoreVersion() string {
 // GoMemoryStats reports the Go runtime memory counters, serialized into a single
 // string so the values can cross the gomobile binding boundary:
 //
-//	heapinuse=<n>,heapalloc=<n>,heapreleased=<n>,heapsys=<n>,stacksys=<n>,sys=<n>,goroutines=<n>
+//	heapinuse=<n>,heapalloc=<n>,heapreleased=<n>,heapsys=<n>,stacksys=<n>,sys=<n>,goroutines=<n>,numgc=<n>,gccpuns=<n>
 //
 // All sizes are in bytes. heapreleased counts memory returned to the operating
 // system, which is what separates a shrinking Go heap from a shrinking process
-// footprint.
+// footprint. sys less heapreleased is the memory that the memory limit counts.
+//
+// numgc counts the garbage collections since the start of the process, and
+// gccpuns is the CPU time that they used, in nanoseconds. Together they show
+// what the memory limit costs: near the limit the runtime collects more often.
 func GoMemoryStats() string {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	return fmt.Sprintf("heapinuse=%d,heapalloc=%d,heapreleased=%d,heapsys=%d,stacksys=%d,sys=%d,goroutines=%d",
-		m.HeapInuse, m.HeapAlloc, m.HeapReleased, m.HeapSys, m.StackSys, m.Sys, runtime.NumGoroutine())
+	return fmt.Sprintf("heapinuse=%d,heapalloc=%d,heapreleased=%d,heapsys=%d,stacksys=%d,sys=%d,goroutines=%d,numgc=%d,gccpuns=%d",
+		m.HeapInuse, m.HeapAlloc, m.HeapReleased, m.HeapSys, m.StackSys, m.Sys, runtime.NumGoroutine(),
+		m.NumGC, gcCPUNanoseconds())
+}
+
+// gcCPUNanoseconds is the CPU time of the garbage collector since the start of
+// the process: an estimate of the runtime, which it brings up to date at the
+// end of each collection.
+func gcCPUNanoseconds() int64 {
+	sample := []metrics.Sample{{Name: "/cpu/classes/gc/total:cpu-seconds"}}
+	metrics.Read(sample)
+	if sample[0].Value.Kind() != metrics.KindFloat64 {
+		return 0
+	}
+	return int64(sample[0].Value.Float64() * 1e9)
 }
 
 // GoFreeOSMemory runs a garbage collection and returns as much unused memory to
