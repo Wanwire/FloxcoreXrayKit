@@ -36,6 +36,8 @@ jobs:
         run: |
           git clone https://go.googlesource.com/mobile /tmp/mobile
           pushd /tmp/mobile
+          # The gomobile commit that the patch applies to
+          git checkout -q "$(cat ${{ github.workspace }}/patches/gomobile.commit)"
           git apply ${{ github.workspace }}/patches/gomobile.patch
           go build -o gomobile ./cmd/gomobile
           chmod +x gomobile

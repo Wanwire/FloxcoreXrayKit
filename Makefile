@@ -7,12 +7,18 @@ GOMOBILE_TARGETS := ios,iossimulator,macos,maccatalyst,appletvos,appletvsimulato
 GOMOBILE_BUILD_FLAGS := -target $(GOMOBILE_TARGETS) -iosversion=$(IOS_VERSION) -macosversion=$(MACOS_VERSION) -tvosversion=$(TVOS_VERSION) -xrosversion=$(XROS_VERSION)
 
 XRAY_CORE_DIR := .tmp/xray-core
+# The gomobile commit that patches/gomobile.patch applies to. The release action reads the same file.
+GOMOBILE_COMMIT := $(shell cat patches/gomobile.commit)
 
 default: xray-core
 	@if [ ! -d ".tmp/mobile" ]; then \
 		  mkdir .tmp || true ;\
                   git clone https://go.googlesource.com/mobile .tmp/mobile ;\
+	fi
+	@if [ "$$(git -C .tmp/mobile rev-parse HEAD)" != "$(GOMOBILE_COMMIT)" ] || [ ! -x .tmp/mobile/gomobile ]; then \
                   pushd .tmp/mobile ;\
+                  git fetch -q origin ;\
+                  git checkout -q -f $(GOMOBILE_COMMIT) ;\
                   git apply ../../patches/gomobile.patch ;\
                   go build -o gomobile ./cmd/gomobile ;\
                   chmod +x gomobile ;\
