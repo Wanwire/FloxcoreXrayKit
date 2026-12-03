@@ -1,8 +1,8 @@
 diff --git a/cmd/gomobile/bind_iosapp.go b/cmd/gomobile/bind_iosapp.go
-index ca3815e..7f2001d 100644
+index d8e8382..b9d05cc 100644
 --- a/cmd/gomobile/bind_iosapp.go
 +++ b/cmd/gomobile/bind_iosapp.go
-@@ -321,7 +321,7 @@ func frameworkLayoutForTarget(t targetInfo, title string) (*frameworkLayout, err
+@@ -317,7 +317,7 @@ func frameworkLayoutForTarget(t targetInfo, title string) (*frameworkLayout, err
  				filepath.Join("Versions/Current", title): title,
  			},
  		}, nil
@@ -12,10 +12,10 @@ index ca3815e..7f2001d 100644
  			headerPath:    "Headers",
  			binaryPath:    ".",
 diff --git a/cmd/gomobile/build.go b/cmd/gomobile/build.go
-index 539ab1d..e14169e 100644
+index ce2eedc..4c0c27a 100644
 --- a/cmd/gomobile/build.go
 +++ b/cmd/gomobile/build.go
-@@ -251,6 +251,8 @@ var (
+@@ -253,6 +253,8 @@ var (
  	buildWork         bool        // -work
  	buildBundleID     string      // -bundleid
  	buildIOSVersion   string      // -iosversion
@@ -24,7 +24,7 @@ index 539ab1d..e14169e 100644
  	buildMacOSVersion string      // -macosversion
  	buildAndroidAPI   int         // -androidapi
  	buildTags         stringsFlag // -tags
-@@ -264,7 +266,9 @@ func addBuildFlags(cmd *command) {
+@@ -281,7 +283,9 @@ func addBuildFlags(cmd *command) {
  	cmd.flag.StringVar(&buildTarget, "target", "android", "")
  	cmd.flag.StringVar(&buildBundleID, "bundleid", "", "")
  	cmd.flag.StringVar(&buildIOSVersion, "iosversion", "13.0", "")
@@ -32,14 +32,14 @@ index 539ab1d..e14169e 100644
 +	cmd.flag.StringVar(&buildTVOSVersion, "tvosversion", "13.0", "")
 +	cmd.flag.StringVar(&buildXROSVersion, "xrosversion", "1.0", "")
 +	cmd.flag.StringVar(&buildMacOSVersion, "macosversion", "11.0", "")
- 	cmd.flag.IntVar(&buildAndroidAPI, "androidapi", minAndroidAPI, "")
+ 	cmd.flag.Func("androidapi", "", setBuildAndroidAPI)
  
  	cmd.flag.BoolVar(&buildA, "a", false, "")
 diff --git a/cmd/gomobile/env.go b/cmd/gomobile/env.go
-index 42a9406..ded358e 100644
+index be2c0ff..74fa8d9 100644
 --- a/cmd/gomobile/env.go
 +++ b/cmd/gomobile/env.go
-@@ -35,13 +35,13 @@ func isApplePlatform(platform string) bool {
+@@ -38,13 +38,13 @@ func isApplePlatform(platform string) bool {
  	return contains(applePlatforms, platform)
  }
  
@@ -56,7 +56,7 @@ index 42a9406..ded358e 100644
  		return []string{"arm64", "amd64"}
  	case "macos", "maccatalyst":
  		return []string{"arm64", "amd64"}
-@@ -61,7 +61,7 @@ func platformOS(platform string) string {
+@@ -64,7 +64,7 @@ func platformOS(platform string) string {
  	switch platform {
  	case "android":
  		return "android"
@@ -65,7 +65,7 @@ index 42a9406..ded358e 100644
  		return "ios"
  	case "macos", "maccatalyst":
  		// For "maccatalyst", Go packages should be built with GOOS=darwin,
-@@ -98,6 +98,10 @@ func platformTags(platform string) []string {
+@@ -101,6 +101,10 @@ func platformTags(platform string) []string {
  		// To help discriminate between darwin, ios, macos, and maccatalyst
  		// targets, there is also a "maccatalyst" tag.
  		return []string{"macos", "maccatalyst"}
@@ -76,7 +76,7 @@ index 42a9406..ded358e 100644
  	default:
  		panic(fmt.Sprintf("unexpected platform: %s", platform))
  	}
-@@ -255,6 +259,31 @@ func envInit() (err error) {
+@@ -267,6 +271,31 @@ func envInit(targets []targetInfo) (err error) {
  				if arch == "arm64" {
  					cflags += " -fembed-bitcode"
  				}
