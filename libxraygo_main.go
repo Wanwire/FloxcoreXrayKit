@@ -159,6 +159,8 @@ func (controller *XrayCoreController) doStart(configContent string) error {
 		return fmt.Errorf("config error: %w", err)
 	}
 
+	udpSessions.setOutbounds(config)
+
 	controller.coreInstance, err = xraycore.New(config)
 	if err != nil {
 		errorString := fmt.Sprintf("xray-core start failed: %s", err)

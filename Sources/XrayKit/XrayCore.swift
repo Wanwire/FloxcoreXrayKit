@@ -203,10 +203,12 @@ public class XrayCoreManager {
         controller?.stop()
     }
 
-    /// Forgets the pooled XHTTP connections and checks the outbounds of the
-    /// burst observatory. Call it when the connections and the results of the
-    /// observatory may be stale, such as after the device slept (the `wake()`
-    /// of the tunnel provider): the balancers then stop using an outbound whose
+    /// Closes the stale connections of UDP sessions, forgets the pooled XHTTP
+    /// connections and checks the outbounds of the burst observatory. Call it
+    /// when the connections and the results of the observatory may be stale,
+    /// such as after the device slept (the `wake()` of the tunnel provider): a
+    /// UDP session that the server ended during the sleep then starts again
+    /// with its next packet, and the balancers stop using an outbound whose
     /// connection broke during the sleep.
     ///
     /// Blocks until the check has finished, after at most the timeout of the
@@ -215,6 +217,17 @@ public class XrayCoreManager {
     @discardableResult
     public func refreshConnections() -> String {
         controller?.refreshConnections() ?? "no controller"
+    }
+
+    /// Closes the connections of the UDP sessions that got no data from the
+    /// server for 2 minutes, and returns their number. xray-core does not see
+    /// that the server ended such a session while the device slept, so its
+    /// packets get no answer; after the close the next packet starts a new
+    /// session. Quick: call it each time the device wakes up (the `wake()` of
+    /// the tunnel provider).
+    @discardableResult
+    public func closeStaleUDPSessions() -> Int {
+        controller?.closeStaleUDPSessions() ?? 0
     }
 
     /// Returns the cumulative traffic transferred over each outbound connection
