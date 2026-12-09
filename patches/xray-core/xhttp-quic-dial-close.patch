@@ -1,0 +1,17 @@
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index 912c349..bc42806 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -227,6 +227,12 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 
+ 				conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, cfg)
+ 				if err != nil {
++					// Wanwire: from upstream after v26.11.9 (XTLS/Xray-core#7413). Without it
++					// each failed dial keeps its UDP socket and the two goroutines of the
++					// transport. Remove this patch when the vendored version has the change.
++					// pktConn first: tr.Close() waits for the read from it to return, which with dialerProxy has no deadline
++					pktConn.Close()
++					tr.Close()
+ 					return nil, err
+ 				}
+ 				context.AfterFunc(conn.Context(), func() { tr.Close(); pktConn.Close() })
