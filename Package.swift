@@ -22,8 +22,8 @@ let package = Package(
     ),
     .binaryTarget(
         name: "LibXrayGo",
-        url: "https://github.com/Wanwire/FloxcoreXrayKit/releases/download/2026.12.08/LibXrayGo.xcframework.zip",
-        checksum: "ebe90069baecd71bc7e7e054ff314b4cdbab8af5be7e6773f2b0d368a79c6323"
+        url: "https://github.com/Wanwire/FloxcoreXrayKit/releases/download/2026.12.13/LibXrayGo.xcframework.zip",
+        checksum: "8963719f9d68282471ac393a0bbdba9438dac2bb0c7f4c76251d8f1d879a0285"
     )
   ]
 )
