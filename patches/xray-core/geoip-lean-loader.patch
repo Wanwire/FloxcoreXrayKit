@@ -1,0 +1,453 @@
+diff --git a/common/geodata/geoip_lean_loader.go b/common/geodata/geoip_lean_loader.go
+new file mode 100644
+index 0000000..c86938a
+--- /dev/null
++++ b/common/geodata/geoip_lean_loader.go
+@@ -0,0 +1,245 @@
++package geodata
++
++// FloxcoreXrayKit: a leaner loader for the geoip codes of a rule.
++//
++// On iOS the network extension is killed at 50 MB. The upstream loader reads the whole entry of a
++// code, unmarshals it into a []*CIDR, adds each CIDR to the builder and then lists all prefixes of
++// the set to find the longest one. For geoip:us (271,874 CIDRs) that took the extension from 17 MB
++// past 50 MB. This loader builds the same IPSet (same ranges, max4 and max6):
++//   - it decodes each CIDR while it reads the file, without a []*CIDR;
++//   - it joins the CIDRs that follow on from each other into one range before the builder, so the
++//     builder holds 104,115 ranges for geoip:us instead of 271,874 prefixes;
++//   - it finds the longest prefix range by range, without the list of all prefixes;
++//   - for a large code it gives the free memory back to the system while it loads, because the
++//     process footprint, not the Go heap, counts for the limit.
++// Measured on an iPhone XR with geoip:us: peak 31 to 35 MB instead of more than 50 MB.
++
++import (
++	"bufio"
++	"context"
++	"io"
++	"net/netip"
++	"runtime"
++	"runtime/debug"
++	"slices"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/platform/filesystem"
++
++	"go4.org/netipx"
++	"google.golang.org/protobuf/encoding/protowire"
++)
++
++// A code with at least this many CIDRs is large: the loader gives the free memory back to the
++// system after each part of this size and after each step
++const geoIPFreeMemoryEvery = 32768
++
++// createFromGeoIP makes the IPSet of the codes of rules, as createFrom with loadIP does
++func createFromGeoIP(rules []*GeoIPRule) (*IPSet, error) {
++	var ipv4Builder, ipv6Builder netipx.IPSetBuilder
++	var current netipx.IPRange
++	flush := func() {
++		if current.IsValid() {
++			if current.From().Is4() {
++				ipv4Builder.AddRange(current)
++			} else {
++				ipv6Builder.AddRange(current)
++			}
++		}
++		current = netipx.IPRange{}
++	}
++	count := 0
++	for _, r := range rules {
++		err := loadIPStream(r.File, r.Code, func(ip []byte, prefixLen uint32) {
++			count++
++			if count%geoIPFreeMemoryEvery == 0 {
++				debug.FreeOSMemory()
++			}
++			addr, ok := netip.AddrFromSlice(ip)
++			if !ok {
++				// the logger formats the message later, when ip is not valid anymore
++				errors.LogError(context.Background(), "ignore invalid IP byte slice: ", slices.Clone(ip))
++				return
++			}
++			prefix := netip.PrefixFrom(addr, int(prefixLen))
++			if !prefix.IsValid() {
++				errors.LogError(context.Background(), "ignore created invalid prefix from addr ", addr, " and length ", prefixLen)
++				return
++			}
++			next := netipx.RangeOfPrefix(prefix)
++			if current.IsValid() && current.From().BitLen() == next.From().BitLen() && current.To().Next() == next.From() {
++				current = netipx.IPRangeFrom(current.From(), next.To())
++				return
++			}
++			flush()
++			current = next
++		})
++		if err != nil {
++			return nil, err
++		}
++		flush()
++	}
++	large := count >= geoIPFreeMemoryEvery
++	freeMemory := func() {
++		if large {
++			debug.FreeOSMemory()
++		} else {
++			runtime.GC() // peak mem
++		}
++	}
++
++	freeMemory()
++	ipv4, err := ipv4Builder.IPSet()
++	if err != nil {
++		return nil, errors.New("failed to build IPv4 set").Base(err)
++	}
++	ipv6, err := ipv6Builder.IPSet()
++	if err != nil {
++		return nil, errors.New("failed to build IPv6 set").Base(err)
++	}
++	ipv4Builder, ipv6Builder = netipx.IPSetBuilder{}, netipx.IPSetBuilder{}
++	freeMemory()
++
++	max4, has4 := longestPrefix(ipv4)
++	max6, has6 := longestPrefix(ipv6)
++	if !has4 {
++		max4 = 0xff
++	} else if max4 == 0 {
++		max4 = 0xfe
++	}
++	if !has6 {
++		max6 = 0xff
++	} else if max6 == 0 {
++		max6 = 0xfe
++	}
++	freeMemory()
++	return &IPSet{ipv4: ipv4, ipv6: ipv6, max4: uint8(max4), max6: uint8(max6)}, nil
++}
++
++// longestPrefix is the longest of the prefixes that ipset.Prefixes() returns, without making that list
++func longestPrefix(ipset *netipx.IPSet) (int, bool) {
++	var prefixes []netip.Prefix
++	longest, has := 0, false
++	for _, r := range ipset.Ranges() {
++		prefixes = r.AppendPrefixes(prefixes[:0])
++		for _, p := range prefixes {
++			has = true
++			longest = max(longest, p.Bits())
++		}
++	}
++	return longest, has
++}
++
++func readVarint(br *bufio.Reader) (uint64, int, error) {
++	var x uint64
++	for i := 0; i < 10; i++ {
++		b, err := br.ReadByte()
++		if err != nil {
++			return 0, i, err
++		}
++		x |= uint64(b&0x7f) << (7 * i)
++		if b < 0x80 {
++			return x, i + 1, nil
++		}
++	}
++	return 0, 10, errors.New("varint overflow")
++}
++
++// loadIPStream calls fn with the address and the prefix length of each CIDR of the geoip code, in
++// file order, while it reads the file. ip is only valid during fn
++func loadIPStream(file, code string, fn func(ip []byte, prefixLen uint32)) error {
++	runtime.GC() // peak mem
++	r, size, err := filesystem.OpenAsset(file)
++	if err != nil {
++		return errors.New("failed to open ", file).Base(err)
++	}
++	defer r.Close()
++	br := bufio.NewReaderSize(r, 64*1024)
++	n, err := seek(br, []byte(code), size)
++	if err != nil {
++		return errors.New("failed to load code ", code, " from ", file).Base(err)
++	}
++	unmarshalErr := func(err error) error {
++		if err == io.EOF {
++			err = io.ErrUnexpectedEOF
++		}
++		return errors.New("error unmarshal IP in ", file, ":", code).Base(err)
++	}
++	for n > 0 {
++		tag, used, err := readVarint(br)
++		if err != nil {
++			return unmarshalErr(err)
++		}
++		n -= used
++		num, typ := protowire.Number(tag>>3), protowire.Type(tag&7)
++		switch typ {
++		case protowire.VarintType:
++			_, used, err = readVarint(br)
++		case protowire.Fixed32Type:
++			used, err = br.Discard(4)
++		case protowire.Fixed64Type:
++			used, err = br.Discard(8)
++		case protowire.BytesType:
++			var l uint64
++			l, used, err = readVarint(br)
++			if err != nil {
++				return unmarshalErr(err)
++			}
++			n -= used
++			if l > uint64(n) {
++				return unmarshalErr(io.ErrUnexpectedEOF)
++			}
++			if num != 2 { // field 2 of GeoIP is a CIDR
++				used, err = br.Discard(int(l))
++				break
++			}
++			// A CIDR is a few bytes, far less than the buffer. A longer one (upstream loads it too)
++			// gets a slice of its own
++			long := l > uint64(br.Size())
++			var msg []byte
++			if long {
++				msg = make([]byte, l)
++				_, err = io.ReadFull(br, msg)
++			} else {
++				msg, err = br.Peek(int(l))
++			}
++			if err != nil {
++				return unmarshalErr(err)
++			}
++			var ip []byte
++			var prefixLen uint64
++			for len(msg) > 0 {
++				f, t, m := protowire.ConsumeTag(msg)
++				if m < 0 {
++					return unmarshalErr(protowire.ParseError(m))
++				}
++				msg = msg[m:]
++				switch {
++				case f == 1 && t == protowire.BytesType:
++					ip, m = protowire.ConsumeBytes(msg)
++				case f == 2 && t == protowire.VarintType:
++					prefixLen, m = protowire.ConsumeVarint(msg)
++				default:
++					m = protowire.ConsumeFieldValue(f, t, msg)
++				}
++				if m < 0 {
++					return unmarshalErr(protowire.ParseError(m))
++				}
++				msg = msg[m:]
++			}
++			fn(ip, uint32(prefixLen))
++			if long {
++				used = int(l)
++			} else {
++				used, err = br.Discard(int(l))
++			}
++		default:
++			return unmarshalErr(errors.New("unexpected wire type ", typ))
++		}
++		if err != nil {
++			return unmarshalErr(err)
++		}
++		n -= used
++	}
++	return nil
++}
+diff --git a/common/geodata/geoip_lean_loader_test.go b/common/geodata/geoip_lean_loader_test.go
+new file mode 100644
+index 0000000..8074ee2
+--- /dev/null
++++ b/common/geodata/geoip_lean_loader_test.go
+@@ -0,0 +1,170 @@
++package geodata
++
++import (
++	"net/netip"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/xtls/xray-core/common/log"
++
++	"google.golang.org/protobuf/encoding/protowire"
++	"google.golang.org/protobuf/proto"
++)
++
++// upstreamCreateFromGeoIP is the upstream loader, which createFromGeoIP replaces
++func upstreamCreateFromGeoIP(rules []*GeoIPRule) (*IPSet, error) {
++	return newIPSetFactory().createFrom(func(add func(*CIDR)) error {
++		for _, r := range rules {
++			cidrs, err := loadIP(r.File, r.Code)
++			if err != nil {
++				return err
++			}
++			for _, c := range cidrs {
++				add(c)
++			}
++		}
++		return nil
++	})
++}
++
++// GEOIP_TEST_FILE is a geoip.dat: each code of it, and geoip:us with geoip:cn, must give the same
++// IPSet as the upstream loader
++func TestLeanGeoIPLoaderBuildsTheUpstreamSet(t *testing.T) {
++	path := os.Getenv("GEOIP_TEST_FILE")
++	if path == "" {
++		t.Skip("GEOIP_TEST_FILE is not set")
++	}
++	t.Setenv("xray.location.asset", filepath.Dir(path))
++	file := filepath.Base(path)
++	data, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sets := [][]string{{"US", "CN"}, {"PRIVATE", "US"}}
++	for len(data) > 0 {
++		_, _, n := protowire.ConsumeTag(data)
++		data = data[n:]
++		entry, n := protowire.ConsumeBytes(data)
++		data = data[n:]
++		_, _, m := protowire.ConsumeTag(entry)
++		code, _ := protowire.ConsumeBytes(entry[m:])
++		sets = append(sets, []string{string(code)})
++	}
++	if len(sets) < 100 {
++		t.Fatalf("only %d codes", len(sets)-2)
++	}
++	for _, codes := range sets {
++		var rules []*GeoIPRule
++		for _, c := range codes {
++			rules = append(rules, &GeoIPRule{File: file, Code: c})
++		}
++		want, err := upstreamCreateFromGeoIP(rules)
++		if err != nil {
++			t.Fatal(codes, err)
++		}
++		got, err := createFromGeoIP(rules)
++		if err != nil {
++			t.Fatal(codes, err)
++		}
++		if got.max4 != want.max4 || got.max6 != want.max6 ||
++			!slices.Equal(got.ipv4.Ranges(), want.ipv4.Ranges()) || !slices.Equal(got.ipv6.Ranges(), want.ipv6.Ranges()) {
++			t.Errorf("%v: max %d/%d, %d/%d ranges; upstream: max %d/%d, %d/%d ranges", codes,
++				got.max4, got.max6, len(got.ipv4.Ranges()), len(got.ipv6.Ranges()),
++				want.max4, want.max6, len(want.ipv4.Ranges()), len(want.ipv6.Ranges()))
++		}
++	}
++}
++
++func TestLeanGeoIPLoaderFailsAsUpstreamForAMissingCode(t *testing.T) {
++	path := os.Getenv("GEOIP_TEST_FILE")
++	if path == "" {
++		t.Skip("GEOIP_TEST_FILE is not set")
++	}
++	t.Setenv("xray.location.asset", filepath.Dir(path))
++	rules := []*GeoIPRule{{File: filepath.Base(path), Code: "NO-SUCH-CODE"}}
++	if _, err := upstreamCreateFromGeoIP(rules); err == nil {
++		t.Fatal("upstream loads a missing code")
++	}
++	if _, err := createFromGeoIP(rules); err == nil {
++		t.Fatal("createFromGeoIP loads a missing code")
++	}
++}
++
++// writeGeoIP writes a geoip file with the code X and returns the rule that loads it
++func writeGeoIP(t *testing.T, cidrs ...*CIDR) []*GeoIPRule {
++	t.Helper()
++	data, err := proto.Marshal(&GeoIPList{Entry: []*GeoIP{{Code: "X", Cidr: cidrs}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	dir := t.TempDir()
++	if err := os.WriteFile(filepath.Join(dir, "geoip.dat"), data, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("xray.location.asset", dir)
++	return []*GeoIPRule{{File: "geoip.dat", Code: "X"}}
++}
++
++// keptLog keeps the log messages and formats none of them, as the logger of the app, which
++// formats a message later on another goroutine
++type keptLog struct {
++	sync.Mutex
++	msgs []log.Message
++}
++
++func (k *keptLog) Handle(msg log.Message) {
++	k.Lock()
++	defer k.Unlock()
++	k.msgs = append(k.msgs, msg)
++}
++
++// The log message of an invalid IP must show that IP when it is formatted after the load, when
++// the read buffer holds other bytes
++func TestLeanGeoIPLoaderLogsTheInvalidIP(t *testing.T) {
++	cidrs := []*CIDR{{Ip: []byte{7, 7, 7}, Prefix: 8}}
++	for i := 0; i < 20000; i++ { // more than the read buffer holds
++		cidrs = append(cidrs, &CIDR{Ip: []byte{10, 0, 0, 0}, Prefix: 8})
++	}
++	rules := writeGeoIP(t, cidrs...)
++	var kept keptLog
++	log.RegisterHandler(&kept)
++	if _, err := createFromGeoIP(rules); err != nil {
++		t.Fatal(err)
++	}
++	kept.Lock()
++	defer kept.Unlock()
++	for _, msg := range kept.msgs {
++		if s := msg.String(); strings.Contains(s, "ignore invalid IP byte slice") {
++			if !strings.HasSuffix(s, "[7 7 7]") {
++				t.Fatal(s)
++			}
++			return
++		}
++	}
++	t.Fatal("no log message for the invalid IP")
++}
++
++// A CIDR that is longer than the read buffer is in the set, as with the upstream loader
++func TestLeanGeoIPLoaderLoadsACIDRLongerThanTheBuffer(t *testing.T) {
++	long := &CIDR{Ip: []byte{11, 0, 0, 0}, Prefix: 8}
++	long.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 15, protowire.BytesType), make([]byte, 70000)))
++	rules := writeGeoIP(t, &CIDR{Ip: []byte{10, 0, 0, 0}, Prefix: 8}, long, &CIDR{Ip: []byte{12, 0, 0, 0}, Prefix: 8})
++	want, err := upstreamCreateFromGeoIP(rules)
++	if err != nil {
++		t.Fatal("upstream: ", err)
++	}
++	got, err := createFromGeoIP(rules)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !slices.Equal(got.ipv4.Ranges(), want.ipv4.Ranges()) || got.max4 != want.max4 {
++		t.Fatalf("%v max %d; upstream: %v max %d", got.ipv4.Ranges(), got.max4, want.ipv4.Ranges(), want.max4)
++	}
++	if !got.ipv4.Contains(netip.MustParseAddr("11.1.2.3")) {
++		t.Fatal("the long CIDR is not in the set")
++	}
++}
+diff --git a/common/geodata/ip_matcher.go b/common/geodata/ip_matcher.go
+index 703b649..dde4f45 100644
+--- a/common/geodata/ip_matcher.go
++++ b/common/geodata/ip_matcher.go
+@@ -822,19 +822,8 @@ func (f *IPSetFactory) GetOrCreateFromGeoIPRules(rules []*GeoIPRule) (*IPSet, er
+ 	}
+ 	errors.LogDebug(context.Background(), "geodata geoip matcher cache MISS ", key)
+ 
+-	ipset, err := f.createFrom(func(add func(*CIDR)) error {
+-		for _, r := range rules {
+-			cidrs, err := loadIP(r.File, r.Code)
+-			if err != nil {
+-				return err
+-			}
+-			for i, c := range cidrs {
+-				add(c)
+-				cidrs[i] = nil // peak mem
+-			}
+-		}
+-		return nil
+-	})
++	// FloxcoreXrayKit: createFromGeoIP builds the same set with much less memory (geoip_lean_loader.go)
++	ipset, err := createFromGeoIP(rules)
+ 	if err == nil {
+ 		f.shared.Store(key, ipset)
+ 	}
