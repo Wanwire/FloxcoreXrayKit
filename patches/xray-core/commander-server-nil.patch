@@ -1,0 +1,36 @@
+diff --git a/app/commander/commander.go b/app/commander/commander.go
+index ac7bd83..e8c2773 100644
+--- a/app/commander/commander.go
++++ b/app/commander/commander.go
+@@ -67,10 +67,30 @@ func (c *Commander) Start() error {
+ 	for _, service := range c.services {
+ 		service.Register(c.server)
+ 	}
++	// Wanwire: the goroutine that this function starts must not read c.server.
++	//
++	// The problem: "go listen(...)" below only queues the goroutine, and the Go scheduler
++	// runs it some time later. The original code read c.server inside the goroutine, thus
++	// at that later time. Close sets c.server to nil. When Close ran before the goroutine
++	// did, the goroutine called Serve on a nil server. That is a nil pointer panic in a
++	// goroutine. No other code can recover it, so it ends the whole process.
++	//
++	// Close comes that early in two cases:
++	//   - The start of the instance failed and the caller closes the instance, to free
++	//     the ports of the inbounds that did start. xray-core starts the inbounds after
++	//     the commander, so an inbound that cannot bind its port leads to a Close a
++	//     moment after this function returned.
++	//   - The caller stops the instance right after a start that succeeded.
++	//
++	// The fix: take a reference to the server here, while the lock is held, and let the
++	// goroutine serve that reference. After an early Close the reference is a stopped
++	// server, not nil: Serve closes the listener and returns ErrServerStopped, and the
++	// goroutine ends.
++	server := c.server
+ 	c.Unlock()
+ 
+ 	listen := func(listener net.Listener) {
+-		if err := c.server.Serve(listener); err != nil {
++		if err := server.Serve(listener); err != nil {
+ 			errors.LogErrorInner(context.Background(), err, "failed to start grpc server")
+ 		}
+ 	}
